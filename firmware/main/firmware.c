@@ -1,4 +1,4 @@
-#include "stdio.h"
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -13,7 +13,7 @@
 #define GPS_READ_TIMEOUT_MS 100
 #define LED_PIN GPIO_NUM_13
 
-void read_nmea(void *arg)
+static void read_nmea(void *arg)
 {
     // configure the driver
     uart_config_t gps_uart =
@@ -47,7 +47,7 @@ void read_nmea(void *arg)
     }
 }
 
-void toggle_led(void *arg)
+static void toggle_led(void *arg)
 {
     int led_level = 0;
 
@@ -63,22 +63,8 @@ void toggle_led(void *arg)
     }
 }
 
-void print_sec(void *arg)
-{
-    float sec = 0.0;
-
-    // print the seconds passed every 1000 ms
-    while (1)
-    {
-        printf("%.1fs\n", sec);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        sec += 1.0;
-    }
-}
-
 void app_main(void)
 {
-    static xTaskCreate(toggle_led, "toggle_led", 2048, NULL, 5, NULL); // Toggles red LED
-    static xTaskCreate(print_sec, "print_sec", 2048, NULL, 5, NULL);   // Print seconds
-    static xTaskCreate(read_nmea, "read_nmea", 2048, NULL, 5, NULL);   // Read and print GPS
+    xTaskCreate(toggle_led, "toggle_led", 2048, NULL, 5, NULL); // Toggles red LED
+    xTaskCreate(read_nmea, "read_nmea", 2048, NULL, 5, NULL);   // Read and print GPS
 }
