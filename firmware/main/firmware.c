@@ -1,15 +1,24 @@
-#include <stdio.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <driver/gpio.h>
+#include "stdio.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
 #include "driver/uart.h"
 
-void read_GPS(void *arg)
+#define GPS_BAUD 9600
+#define GPS_UART UART_NUM_1
+#define GPS_TX_PIN 39
+#define GPS_RX_PIN 38
+#define GPS_RX_BUF_SIZE 1024
+#define GPS_READ_CHUNK_SIZE 128
+#define GPS_READ_TIMEOUT_MS 100
+#define LED_PIN GPIO_NUM_13
+
+void read_nmea(void *arg)
 {
     // configure the driver
     uart_config_t gps_uart =
         {
-            .baud_rate = 9600,
+            .baud_rate = GPS_BAUD,
             .data_bits = UART_DATA_8_BITS,
             .parity = UART_PARITY_DISABLE,
             .stop_bits = UART_STOP_BITS_1,
@@ -17,37 +26,39 @@ void read_GPS(void *arg)
             .source_clk = UART_SCLK_DEFAULT};
 
     // install, configure, and set the pin for the UART msg
-    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_1, 1024, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(UART_NUM_1, &gps_uart));
-    ESP_ERROR_CHECK(uart_set_pin(UART_NUM_1, 39, 38, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_driver_install(GPS_UART, GPS_RX_BUF_SIZE, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(GPS_UART, &gps_uart));
+    ESP_ERROR_CHECK(uart_set_pin(GPS_UART, GPS_TX_PIN, GPS_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
     // initialize message buffer
-    uint8_t gps_msg_buf[128];
+    uint8_t nmea_buf[GPS_READ_CHUNK_SIZE];
 
     while (1)
     {
-        // read and print bytes
-        int read_bytes = uart_read_bytes(UART_NUM_1, gps_msg_buf, sizeof(gps_msg_buf) - 1, pdMS_TO_TICKS(100));
+        // wait at most the read timeout so the task stays responsive
+        // returns early when bytes arrive
+        // '- 1' leaves room for terminator to prevent overflow
+        int read_bytes = uart_read_bytes(GPS_UART, nmea_buf, sizeof(nmea_buf) - 1, pdMS_TO_TICKS(GPS_READ_TIMEOUT_MS));
         if (read_bytes > 0)
         {
-            gps_msg_buf[read_bytes] = '\0';
-            printf("Message: %s\n", gps_msg_buf);
+            nmea_buf[read_bytes] = '\0';
+            printf("Message: %s\n", nmea_buf);
         }
     }
 }
 
-void toggle_LED(void *arg)
+void toggle_led(void *arg)
 {
-    int LED_level = 0;
+    int led_level = 0;
 
-    // set pin 13 as an output
-    gpio_set_direction(GPIO_NUM_13, GPIO_MODE_OUTPUT);
+    // set led pin as an output
+    gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
 
-    // flip the LED every 250 ms
+    // toggle the LED every 250 ms
     while (1)
     {
-        LED_level = !LED_level;
-        gpio_set_level(GPIO_NUM_13, LED_level);
+        led_level = !led_level;
+        gpio_set_level(LED_PIN, led_level);
         vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
@@ -56,7 +67,7 @@ void print_sec(void *arg)
 {
     float sec = 0.0;
 
-    // print the seconds passed every 2000ms
+    // print the seconds passed every 1000 ms
     while (1)
     {
         printf("%.1fs\n", sec);
@@ -67,7 +78,7 @@ void print_sec(void *arg)
 
 void app_main(void)
 {
-    xTaskCreate(toggle_LED, "toggle_LED", 2048, NULL, 5, NULL); // Toggles red LED
-    xTaskCreate(print_sec, "print_sec", 2048, NULL, 5, NULL);   // Print seconds
-    xTaskCreate(read_GPS, "read_GPS", 2048, NULL, 5, NULL);     // Read and print GPS
+    static xTaskCreate(toggle_led, "toggle_led", 2048, NULL, 5, NULL); // Toggles red LED
+    static xTaskCreate(print_sec, "print_sec", 2048, NULL, 5, NULL);   // Print seconds
+    static xTaskCreate(read_nmea, "read_nmea", 2048, NULL, 5, NULL);   // Read and print GPS
 }
