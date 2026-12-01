@@ -1,6 +1,4 @@
 // Bike computer firmware
-// Reads NMEA sentences from the GPS over UART1 and prints them raw
-// Stage 1 step 1, no parsing yet
 
 #include <stdio.h>
 
@@ -8,6 +6,8 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_log.h"
+#include "nmea.h"
 
 // GPS. the wing solders these pins, so they aren't a choice
 #define GPS_UART UART_NUM_1
@@ -24,6 +24,8 @@
 // stack size is in bytes here, not words like plain FreeRTOS
 #define TASK_STACK_BYTES 2048
 #define TASK_PRIORITY 5
+
+static const char *TAG = "gps";
 
 static void read_nmea(void *arg)
 {
@@ -46,17 +48,20 @@ static void read_nmea(void *arg)
 
     while (1)
     {
-        // the read is also the wait. it comes back as soon as bytes arrive,
-        // or after the timeout if nothing does, so no vTaskDelay needed
-        // reading one byte short leaves room for the terminator below,
-        // so a full read can't overflow
+        // determine number of read bytes until the timeout
         int read_bytes = uart_read_bytes(GPS_UART, nmea_buf,
-                                         sizeof(nmea_buf) - 1,
+                                         sizeof(nmea_buf),
                                          pdMS_TO_TICKS(GPS_READ_TIMEOUT_MS));
-        if (read_bytes > 0)
+
+        // loop one character at a time until you reach
+        // a full sentence, then log the sentence
+        for (int i = 0; i < read_bytes; i++)
         {
-            nmea_buf[read_bytes] = '\0';
-            printf("Message: %s\n", (char *)nmea_buf);
+            uint8_t b = nmea_buf[i];
+            if (nmea_feed_byte(b))
+            {
+                ESP_LOGI(TAG, "%s", nmea_sentence());
+            }
         }
     }
 }
