@@ -135,7 +135,7 @@ You usually stop the ride at home and then power off, so upload hooks into power
 **Retries if Wi-Fi wasn't there:**
 
 - **Timed wake-ups.** While rides are pending, the S3 wakes from deep sleep about every 30 minutes, tries Wi-Fi, and sleeps again. Display stays off. Each try costs very little.
-- **Capped.** Retries stop after a few hours (start with 4, tune later) so a forgotten ride doesn't slowly drain the battery in a drawer.
+- **Capped.** Retries stop after a few hours (4 hours) so a forgotten ride doesn't slowly drain the battery in a drawer.
 - **Power on.** It also checks on every power on, so a ride that ended at a coffee shop still gets home eventually.
 
 **Other details:**
@@ -173,9 +173,9 @@ The two halves talk over UART. The S3 sends commands like setting a value or cha
 - [ ] 2 m dead band for elevation gain
 - [ ] UI refresh at 5 Hz, send only changes
 - [x] One `RideState` struct, lap data as snapshots, UI task does the diffing
-- [x] Packed binary on device, about 20 bytes a point, site interprets the raw values
+- [x] Packed binary on device, about 20 bytes a point, with a versioned header; site interprets the raw values
 - [x] Automatic upload at power off, no save button
-- [ ] Retry every 30 minutes, capped at 4 hours
+- [x] Retry every 30 minutes, capped at 4 hours
 - [ ] Upload to `POST /api/rides`, delete local copy only after success
 
 ## 3. User experience
