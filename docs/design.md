@@ -34,16 +34,21 @@ flowchart TD
     DRX -->|touch event| Q
     TICK["1 Hz timer"] -->|tick| Q
 
-    Q --> RIDE["ride_task<br/>state machine + all calculations<br/>owns RideState"]
+    Q --> RIDE["ride_task<br/>state machine + all calculations<br/>owns one RideState struct<br/>incl. lap snapshots"]
 
-    RIDE -->|"snapshot, mutex"| UI["ui_task, 5 Hz<br/>send only changed values"]
+    RIDE -->|"snapshot, mutex"| UI["ui_task, 5 Hz<br/>keeps copy of last sent values<br/>sends only what changed"]
     UI -->|"UART2 commands<br/>speed.txt=&quot;17.4&quot;"| NX["Nextion<br/>draws the page"]
 
-    RIDE -->|"track point, 1 Hz"| LOG["log_task<br/>buffer, write every 10 s"]
-    LOG --> FS[("Flash, LittleFS<br/>packed binary ride file<br/>+ summary JSON")]
+    RIDE -->|"track point, 1 Hz<br/>whole ride"| LOG["log_task<br/>buffer in RAM, write every 10 s"]
+    LOG --> FS[("Flash, LittleFS<br/>packed binary, ~20 B per point<br/>+ summary JSON")]
 
-    FS -->|"at power off, on home Wi-Fi"| SYNC["sync_task<br/>HTTPS POST"]
-    SYNC --> SITE[("Personal site<br/>/api/rides")]
+    OFF["Hold to power off<br/>screen dark, boost off"] --> SYNC
+    RETRY["Timer wake every 30 min<br/>while rides pending, max 4 h"] --> SYNC
+    ON["Power on"] --> SYNC
+    FS -->|"pending rides"| SYNC{"sync_task<br/>home Wi-Fi in range?"}
+    SYNC -->|"yes: HTTPS POST"| SITE[("Personal site<br/>/api/rides<br/>decodes raw values")]
+    SITE -->|"200 OK: delete local copy"| FS
+    SYNC -->|"no: keep queued"| SLEEP(["Deep sleep"])
     SITE -.->|"later, optional"| STRAVA(["Strava"])
 ```
 
