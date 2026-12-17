@@ -16,11 +16,132 @@ A handlebar cycling computer built on the Adafruit ESP32-S3 Feather with a GPS F
 
 Why: the screen stays swappable, and all the real logic lives in firmware that can be tested.
 
-### Display protocol
+### 2.1 Data flow
+
+**Proposed, for review.** Every step from the satellites to the personal site.
+
+```mermaid
+flowchart TD
+    SAT(["GPS satellites"]) -->|radio signals| RCV["GPS FeatherWing receiver<br/>computes position, speed, UTC time"]
+    RCV -->|"NMEA text, UART1, 9600 baud, 1 Hz"| GPS["gps_task<br/>assemble + parse RMC, GGA"]
+    BARO["BMP390 barometer"] -->|"I2C, 4 Hz"| BT["baro_task<br/>pressure to altitude, smoothing"]
+    BTN["Physical button"] -->|"GPIO interrupt"| BI["button handler<br/>debounce, tap vs hold"]
+    NXIN["Nextion touch"] -->|"UART2 touch events"| DRX["display_rx_task<br/>decode taps"]
+
+    GPS -->|gps_fix| Q[["Event queue"]]
+    BT -->|baro_sample| Q
+    BI -->|tap / hold| Q
+    DRX -->|touch event| Q
+    TICK["1 Hz timer"] -->|tick| Q
+
+    Q --> RIDE["ride_task<br/>state machine + all calculations<br/>owns RideState"]
+
+    RIDE -->|"snapshot, mutex"| UI["ui_task, 5 Hz<br/>send only changed values"]
+    UI -->|"UART2 commands<br/>speed.txt=&quot;17.4&quot;"| NX["Nextion<br/>draws the page"]
+
+    RIDE -->|"track point, 1 Hz"| LOG["log_task<br/>buffer, write every 10 s"]
+    LOG --> FS[("Flash, LittleFS<br/>ride CSV + summary JSON")]
+
+    FS -->|"after ride, on Wi-Fi"| SYNC["sync_task<br/>HTTPS POST"]
+    SYNC --> SITE[("Personal site<br/>/api/rides")]
+    SITE -.->|"later, optional"| STRAVA(["Strava"])
+```
+
+#### Step by step
+
+**1. Satellites to receiver.** The satellites only broadcast timing signals. The receiver on the FeatherWing does the hard math and works out position, altitude, UTC time and speed. Speed comes from the Doppler shift of the signals, which is far more accurate than differencing positions, so the firmware uses the receiver's speed directly.
+
+**2. Receiver to S3.** The receiver sends NMEA text sentences over UART1 (RX 38, TX 39) at 9600 baud, once a second.
+
+- On boot, the S3 tells the receiver to send only `RMC` and `GGA`, the two sentences that matter. Less text, less parsing.
+- `RMC`: fix valid, speed over ground, lat/lon, UTC date and time.
+- `GGA`: fix quality, satellite count, HDOP, GPS altitude.
+- 1 Hz to start. The receiver can go to 5 or 10 Hz later if speed feels laggy.
+
+**3. Input tasks.** Each input source gets its own small FreeRTOS task (or interrupt) that turns raw bytes into a clean, typed event and drops it on one shared **event queue**.
+
+| Source | Task | Event |
+|---|---|---|
+| GPS | `gps_task` | `gps_fix` (valid, speed, lat, lon, time, sats, HDOP) |
+| Barometer | `baro_task` | `baro_sample` (smoothed altitude) |
+| Button | GPIO interrupt + debounce | `button_tap`, `button_hold` |
+| Touchscreen | `display_rx_task` | `touch` (page, component) |
+| Timer | 1 Hz FreeRTOS timer | `tick` |
+
+Input tasks never do ride math. They just translate.
+
+**4. The ride task.** One task, `ride_task`, owns all ride state and does every calculation. It's the only thing allowed to change `RideState`, so there are no races between tasks.
+
+| Value | How it's calculated |
+|---|---|
+| Speed | Receiver's speed over ground, converted from knots to mph, lightly smoothed. Shows dashes with no fix. |
+| Distance | Haversine distance between consecutive fixes. Ignored when speed is under about 1.5 mph or HDOP is poor, so GPS drift at a red light doesn't add miles. |
+| Elapsed time | Wall clock since the ride started, from the 1 Hz tick. Moving time is tracked separately for the log. |
+| Elevation gain | Barometer altitude, counted only when it climbs past a dead band (start at 2 m, tune on real rides) so sensor noise doesn't add up. |
+| Lap | Snapshot of time, distance and gain at each lap press. Lap stats are current values minus the last snapshot. |
+| Average speed | Distance divided by moving time. |
+
+It also runs the screen state machine: start, ride, stop confirm, summary, settings, sleep.
+
+**5. Ride task to display.** The ride task never talks to the display directly.
+
+- After each update, it copies `RideState` into a shared **snapshot** guarded by a mutex.
+- `ui_task` reads the snapshot 5 times a second, compares it to what it last sent, and sends only the fields that changed.
+- Commands are Nextion text like `speed.txt="17.4"` or `page ride`, each ending in three `0xFF` bytes, over UART2 (pins 9, 10) at 115200 baud.
+- Animations like the lap roll-up are triggered by one command and run on the Nextion's own timers.
+
+Why split it: the ride math runs at its own pace, the screen refreshes at its own pace, and a slow serial write never delays a calculation.
+
+**6. Display draws.** The Nextion holds every page, font and image in its own flash (built in the Nextion Editor). When a `speed.txt` command arrives, it redraws that one text box. The S3 never sends pixels.
+
+**7. Logging.** Once a second during a ride, the ride task sends a **track point** to `log_task`.
+
+- Track point: UTC time, lat, lon, speed, barometric altitude, lap number.
+- `log_task` buffers points in RAM and appends them to flash every 10 seconds, since flash writes are slow and shouldn't stall the ride.
+- Stored on a LittleFS partition as a **CSV file per ride**. CSV can be appended line by line, so a crash or dead battery loses at most 10 seconds.
+- At stop, a small **summary JSON** is written next to it (totals, laps, start and end time).
+- File names come from GPS UTC time, e.g. `2026-12-16_0830.csv`.
+- Space: a 2 hour ride is about 7,200 rows, roughly 400 KB. With about 2 MB of storage that's 4 to 5 rides, which is why upload deletes local copies.
+
+**8. Upload to the personal site.**
+
+- On the end-of-ride screen and at every power on, `sync_task` checks for un-uploaded rides.
+- If a saved Wi-Fi network is in range, it connects and sends each ride to an API endpoint on the personal site, e.g. `POST /api/rides`, with the summary JSON and the CSV.
+- Requests carry a device token so only the bike computer can post.
+- The local file is deleted only after the site answers with success. Otherwise it stays queued for next time.
+- The site converts the CSV to GPX, stores it, and shows the ride: map, stats, laps.
+- Later, optional: the site forwards GPX to Strava through its upload API.
+
+Why the site and not the device does the conversion: the device stays simple, and the site can change formats without a firmware update.
+
+### 2.2 Task summary
+
+| Task | Runs | Job |
+|---|---|---|
+| `gps_task` | On UART data | Read and parse NMEA |
+| `baro_task` | 4 Hz | Read pressure, compute altitude |
+| `display_rx_task` | On UART data | Decode touch events |
+| `ride_task` | On every event | State machine and all math |
+| `ui_task` | 5 Hz | Push changed values to the display |
+| `log_task` | Every 10 s | Write track points to flash |
+| `sync_task` | When not riding | Upload rides over Wi-Fi |
+
+### 2.3 Display protocol
 
 The two halves talk over UART. The S3 sends commands like setting a value or changing page. The display sends back tap events.
 
 **Next step:** write the command vocabulary, one entry per page, value and event. This is the contract between the two halves and should be settled before building the Nextion pages.
+
+### 2.4 Decisions to review
+
+- [ ] One central event queue and a single `ride_task` owning state
+- [ ] GPS at 1 Hz to start
+- [ ] Speed from the receiver's Doppler speed, not position differences
+- [ ] Distance drift filter: ignore under 1.5 mph or poor HDOP
+- [ ] 2 m dead band for elevation gain
+- [ ] UI refresh at 5 Hz, send only changes
+- [ ] CSV on device, GPX made by the site
+- [ ] Upload over Wi-Fi to `POST /api/rides`, delete only after success
 
 ## 3. User experience
 
@@ -158,7 +279,9 @@ Easy to open and maintain without giving up weather resistance. This is the prod
 - [ ] End-of-ride summary screen contents
 - [ ] Final stop button placement
 - [ ] Settings page layout and how settings persist
-- [ ] Ride logging format and storage
+- [ ] Review the proposed data flow in 2.4
+- [ ] Rides page and API on the personal site
+- [ ] How Wi-Fi credentials get onto the device
 - [ ] Button choice, placement on the case, and how it's sealed
 - [ ] Connector choice for the button and boost converter
 - [ ] Final pin assignments
