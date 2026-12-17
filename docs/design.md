@@ -40,9 +40,9 @@ flowchart TD
     UI -->|"UART2 commands<br/>speed.txt=&quot;17.4&quot;"| NX["Nextion<br/>draws the page"]
 
     RIDE -->|"track point, 1 Hz"| LOG["log_task<br/>buffer, write every 10 s"]
-    LOG --> FS[("Flash, LittleFS<br/>ride CSV + summary JSON")]
+    LOG --> FS[("Flash, LittleFS<br/>packed binary ride file<br/>+ summary JSON")]
 
-    FS -->|"after ride, on Wi-Fi"| SYNC["sync_task<br/>HTTPS POST"]
+    FS -->|"at power off, on home Wi-Fi"| SYNC["sync_task<br/>HTTPS POST"]
     SYNC --> SITE[("Personal site<br/>/api/rides")]
     SITE -.->|"later, optional"| STRAVA(["Strava"])
 ```
@@ -72,13 +72,15 @@ Input tasks never do ride math. They just translate.
 
 **4. The ride task.** One task, `ride_task`, owns all ride state and does every calculation. It's the only thing allowed to change `RideState`, so there are no races between tasks.
 
+**Decided:** `RideState` is one struct that holds everything, including lap data. It stays simple. Working out what changed is the UI task's job, not the ride state's.
+
 | Value | How it's calculated |
 |---|---|
 | Speed | Receiver's speed over ground, converted from knots to mph, lightly smoothed. Shows dashes with no fix. |
 | Distance | Haversine distance between consecutive fixes. Ignored when speed is under about 1.5 mph or HDOP is poor, so GPS drift at a red light doesn't add miles. |
 | Elapsed time | Wall clock since the ride started, from the 1 Hz tick. Moving time is tracked separately for the log. |
 | Elevation gain | Barometer altitude, counted only when it climbs past a dead band (start at 2 m, tune on real rides) so sensor noise doesn't add up. |
-| Lap | Snapshot of time, distance and gain at each lap press. Lap stats are current values minus the last snapshot. |
+| Lap | Each lap press saves a snapshot of the current time, distance and gain inside `RideState`. Lap stats are "now minus the last snapshot". |
 | Average speed | Distance divided by moving time. |
 
 It also runs the screen state machine: start, ride, stop confirm, summary, settings, sleep.
@@ -86,7 +88,7 @@ It also runs the screen state machine: start, ride, stop confirm, summary, setti
 **5. Ride task to display.** The ride task never talks to the display directly.
 
 - After each update, it copies `RideState` into a shared **snapshot** guarded by a mutex.
-- `ui_task` reads the snapshot 5 times a second, compares it to what it last sent, and sends only the fields that changed.
+- `ui_task` keeps its own copy of what it last sent to the display. 5 times a second it reads the snapshot, compares field by field against that copy, and sends only the values that changed.
 - Commands are Nextion text like `speed.txt="17.4"` or `page ride`, each ending in three `0xFF` bytes, over UART2 (pins 9, 10) at 115200 baud.
 - Animations like the lap roll-up are triggered by one command and run on the Nextion's own timers.
 
@@ -94,22 +96,47 @@ Why split it: the ride math runs at its own pace, the screen refreshes at its ow
 
 **6. Display draws.** The Nextion holds every page, font and image in its own flash (built in the Nextion Editor). When a `speed.txt` command arrives, it redraws that one text box. The S3 never sends pixels.
 
-**7. Logging.** Once a second during a ride, the ride task sends a **track point** to `log_task`.
+**7. Logging.** Logging runs the whole ride, not just at the end. Once a second the ride task sends a **track point** to `log_task`.
 
-- Track point: UTC time, lat, lon, speed, barometric altitude, lap number.
-- `log_task` buffers points in RAM and appends them to flash every 10 seconds, since flash writes are slow and shouldn't stall the ride.
-- Stored on a LittleFS partition as a **CSV file per ride**. CSV can be appended line by line, so a crash or dead battery loses at most 10 seconds.
-- At stop, a small **summary JSON** is written next to it (totals, laps, start and end time).
-- File names come from GPS UTC time, e.g. `2026-12-16_0830.csv`.
-- Space: a 2 hour ride is about 7,200 rows, roughly 400 KB. With about 2 MB of storage that's 4 to 5 rides, which is why upload deletes local copies.
+- Track point: time, lat, lon, speed, barometric altitude, lap number. Raw values only. All interpretation and visuals happen later on the site.
+- `log_task` buffers points in RAM and appends them to flash every 10 seconds, since flash writes are slow and shouldn't stall the ride. A crash or dead battery loses at most 10 seconds.
+- **Decided: packed binary, not text.** Each point is a fixed-size record of about 20 bytes:
 
-**8. Upload to the personal site.**
+  | Field | Type | Size |
+  |---|---|---|
+  | Seconds since ride start | `uint32` | 4 |
+  | Latitude, degrees x 10^7 | `int32` | 4 |
+  | Longitude, degrees x 10^7 | `int32` | 4 |
+  | Speed, cm/s | `uint16` | 2 |
+  | Baro altitude, decimetres | `int32` | 4 |
+  | Lap number | `uint8` | 1 |
+  | Flags (fix valid, etc.) | `uint8` | 1 |
 
-- On the end-of-ride screen and at every power on, `sync_task` checks for un-uploaded rides.
-- If a saved Wi-Fi network is in range, it connects and sends each ride to an API endpoint on the personal site, e.g. `POST /api/rides`, with the summary JSON and the CSV.
+  The file starts with a small header holding a format version and the ride's UTC start time, so the site can decode it and old files stay readable if the format changes.
+- At stop, a small **summary JSON** is written next to it (totals, laps, start and end time). Stopping just closes the file. **There is no save button.** The ride is already on flash.
+- File names come from GPS UTC time, e.g. `2026-12-16_0830.bin`.
+- Space: a 2 hour ride is 7,200 points at about 20 bytes, roughly 145 KB. With about 2 MB of storage that's about a dozen rides. Text CSV would be about 430 KB a ride (4 or 5 rides), and GPX about three times that.
+
+**8. Upload to the personal site.** Automatic. No button to press.
+
+You usually stop the ride at home and then power off, so upload hooks into power off:
+
+1. Hold to power off. The screen goes dark and the boost converter shuts off right away, so it feels off.
+2. Behind the scenes the S3 stays awake and looks for a saved Wi-Fi network for a few seconds.
+3. If it finds one, `sync_task` sends each pending ride to an API endpoint on the personal site, e.g. `POST /api/rides`, with the summary JSON and the binary file.
+4. Once the site answers with success, the local file is deleted. Otherwise it stays queued.
+5. The S3 goes into deep sleep.
+
+**Retries if Wi-Fi wasn't there:**
+
+- **Timed wake-ups.** While rides are pending, the S3 wakes from deep sleep about every 30 minutes, tries Wi-Fi, and sleeps again. Display stays off. Each try costs very little.
+- **Capped.** Retries stop after a few hours (start with 4, tune later) so a forgotten ride doesn't slowly drain the battery in a drawer.
+- **Power on.** It also checks on every power on, so a ride that ended at a coffee shop still gets home eventually.
+
+**Other details:**
+
 - Requests carry a device token so only the bike computer can post.
-- The local file is deleted only after the site answers with success. Otherwise it stays queued for next time.
-- The site converts the CSV to GPX, stores it, and shows the ride: map, stats, laps.
+- The site decodes the binary file, converts to GPX where needed, stores the raw points, and shows the ride however it likes: map, stats, laps.
 - Later, optional: the site forwards GPX to Strava through its upload API.
 
 Why the site and not the device does the conversion: the device stays simple, and the site can change formats without a firmware update.
@@ -124,7 +151,7 @@ Why the site and not the device does the conversion: the device stays simple, an
 | `ride_task` | On every event | State machine and all math |
 | `ui_task` | 5 Hz | Push changed values to the display |
 | `log_task` | Every 10 s | Write track points to flash |
-| `sync_task` | When not riding | Upload rides over Wi-Fi |
+| `sync_task` | At power off, timed retries, power on | Upload pending rides over Wi-Fi |
 
 ### 2.3 Display protocol
 
@@ -140,8 +167,11 @@ The two halves talk over UART. The S3 sends commands like setting a value or cha
 - [ ] Distance drift filter: ignore under 1.5 mph or poor HDOP
 - [ ] 2 m dead band for elevation gain
 - [ ] UI refresh at 5 Hz, send only changes
-- [ ] CSV on device, GPX made by the site
-- [ ] Upload over Wi-Fi to `POST /api/rides`, delete only after success
+- [x] One `RideState` struct, lap data as snapshots, UI task does the diffing
+- [x] Packed binary on device, about 20 bytes a point, site interprets the raw values
+- [x] Automatic upload at power off, no save button
+- [ ] Retry every 30 minutes, capped at 4 hours
+- [ ] Upload to `POST /api/rides`, delete local copy only after success
 
 ## 3. User experience
 
@@ -219,9 +249,10 @@ The rule across the device: **hold means "I mean it", tap means "never mind".**
 
 ### 3.8 Power off
 
-- Power off is a deep sleep, not a true cutoff.
+- Power off is a deep sleep, not a true cutoff. The screen goes dark immediately.
+- Before sleeping, the S3 tries to upload pending rides over Wi-Fi (see 2.1, step 8).
 - The S3 also switches off the display's boost converter through its enable pin. A sleeping Nextion still draws current, and through the boost that would drain the battery in a few days.
-- Only the physical button can wake the device, since a sleeping screen can't sense a tap.
+- Only the physical button can wake the device for you, since a sleeping screen can't sense a tap. The S3 may also wake itself on a timer to retry an upload, with the display left off.
 
 ### 3.9 Settings
 
